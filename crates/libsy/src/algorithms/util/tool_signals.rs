@@ -563,7 +563,9 @@ fn classify_tool_call_with_semantics(
         && let Some(cmd) = command_text(command)
     {
         // Write/edit redirection trumps read-like operands.
-        if BASH_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) || shell_command_is_write(&cmd) {
+        let writes = without_null_redirects(&cmd);
+        if BASH_WRITE_PATTERNS.iter().any(|p| writes.contains(p)) || shell_command_is_write(&writes)
+        {
             return ToolSemantic::Mutate(MutationKind::Write);
         }
         if cmd.contains("python") && PYTHON_WRITE_PATTERNS.iter().any(|p| cmd.contains(p)) {
@@ -1062,6 +1064,26 @@ fn patch_command(words: &[&str], depth: usize) -> bool {
         }
     }
     false
+}
+
+/// Drops redirects to `/dev/null`, which discard output instead of writing a file.
+fn without_null_redirects(command: &str) -> String {
+    const NULL_DEVICE: &str = "/dev/null";
+    let mut kept = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(start) = rest.find(NULL_DEVICE) {
+        let (through, after) = rest.split_at(start + NULL_DEVICE.len());
+        let ends_word = after.chars().next().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '"' | '\'' | '`')
+        });
+        match through[..start].trim_end().strip_suffix('>') {
+            Some(before) if ends_word => kept.push_str(before.trim_end_matches('>')),
+            _ => kept.push_str(through),
+        }
+        rest = after;
+    }
+    kept.push_str(rest);
+    kept
 }
 
 fn shell_command_is_write(command: &str) -> bool {
@@ -3247,6 +3269,39 @@ mod tests {
             classify_tool_call("exec_command", Some(command)),
             ToolSemantic::Unknown
         );
+    }
+
+    #[test]
+    fn null_redirects_are_not_writes() {
+        // Discarding output leaves no file behind, however the redirect is spaced.
+        for command in [
+            "grep -rn foo src 2> /dev/null",
+            "grep -rn foo src > /dev/null 2>&1",
+            "cat /app/main.py >> /dev/null",
+            "(ls /app 2> /dev/null)",
+        ] {
+            assert_eq!(
+                classify_tool_call("Bash", Some(command)),
+                ToolSemantic::Observe,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            classify_tool_call("Bash", Some("sed -i s/a/b/ src/a.py 2> /dev/null")),
+            ToolSemantic::Mutate(MutationKind::Edit),
+        );
+        // A real output file still counts, next to a discarded stream or not.
+        for command in [
+            "grep -rn foo src 2> /dev/null > /tmp/out",
+            "grep -rn foo src > out.txt 2> /dev/null",
+            "cat /etc/hosts > /dev/nullish",
+        ] {
+            assert_eq!(
+                classify_tool_call("Bash", Some(command)),
+                ToolSemantic::Mutate(MutationKind::Write),
+                "{command}"
+            );
+        }
     }
 
     #[test]
